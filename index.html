@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>AI 拍照數數量</title>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #111827;
+      color: #f9fafb;
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    header {
+      padding: 14px 16px;
+      background: #1f2937;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #374151;
+    }
+    header h1 { margin: 0; font-size: 18px; }
+    #status { font-size: 12px; color: #9ca3af; }
+    .count-bar {
+      background: #0f172a;
+      padding: 12px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #1e293b;
+    }
+    .count-num { font-size: 28px; font-weight: 700; color: #38bdf8; }
+    .hint { font-size: 12px; color: #cbd5e1; max-width: 65%; line-height: 1.4; }
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 8px;
+      padding: 12px 16px;
+      background: #1f2937;
+    }
+    button, label.btn {
+      appearance: none;
+      border: none;
+      border-radius: 10px;
+      padding: 12px 8px;
+      font-size: 14px;
+      font-weight: 600;
+      text-align: center;
+      cursor: pointer;
+      color: #fff;
+    }
+    .btn-cam { background: #2563eb; }
+    .btn-upload { background: #059669; }
+    .btn-clear { background: #4b5563; }
+    .btn-snap { background: #dc2626; grid-column: span 3; padding: 14px; font-size: 16px; }
+    input[type="file"] { display: none; }
+    .stage {
+      position: relative;
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+      overflow: hidden;
+    }
+    video, canvas {
+      max-width: 100%;
+      max-height: 68vh;
+      border-radius: 12px;
+      background: #000;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    }
+    #video { display: none; }
+    #canvas { display: none; touch-action: manipulation; }
+    .empty-tip {
+      color: #9ca3af;
+      text-align: center;
+      font-size: 14px;
+      line-height: 1.6;
+      padding: 24px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>AI 拍照數數量</h1>
+    <div id="status">載入模型中...</div>
+  </header>
+
+  <div class="count-bar">
+    <div>
+      <div style="font-size:12px;color:#94a3b8;">目前總數</div>
+      <div class="count-num" id="totalCount">0</div>
+    </div>
+    <div class="hint">AI 自動辨識後，可點畫面「新增標記」或點現有紅點「移除」修正數量。</div>
+  </div>
+
+  <div class="controls">
+    <button class="btn-cam" id="btnStartCam" type="button">開啟相機</button>
+    <label class="btn btn-upload" for="fileInput">選取照片</label>
+    <input type="file" id="fileInput" accept="image/*" />
+    <button class="btn-clear" id="btnClear" type="button">清除重算</button>
+    <button class="btn-snap" id="btnSnap" type="button" style="display:none;">拍照並辨識</button>
+  </div>
+
+  <div class="stage">
+    <div class="empty-tip" id="emptyTip">
+      點選「開啟相機」拍照，或點選「選取照片」從相簿挑一張圖開始數數量。
+    </div>
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <script>
+    let model = null;
+    let stream = null;
+    let currentImg = new Image();
+    let markers = []; // { x, y } 比例座標 (0~1)
+
+    const statusEl = document.getElementById('status');
+    const totalCountEl = document.getElementById('totalCount');
+    const btnStartCam = document.getElementById('btnStartCam');
+    const btnSnap = document.getElementById('btnSnap');
+    const btnClear = document.getElementById('btnClear');
+    const fileInput = document.getElementById('fileInput');
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const emptyTip = document.getElementById('emptyTip');
+
+    async function loadModel() {
+      try {
+        model = await cocoSsd.load();
+        statusEl.textContent = '模型已就緒';
+      } catch (err) {
+        statusEl.textContent = '模型載入失敗，請檢查網路';
+      }
+    }
+    loadModel();
+
+    function stopCamera() {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      video.style.display = 'none';
+      btnSnap.style.display = 'none';
+    }
+
+    btnStartCam.addEventListener('click', async () => {
+      stopCamera();
+      emptyTip.style.display = 'none';
+      canvas.style.display = 'none';
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false
+        });
+        video.srcObject = stream;
+        video.style.display = 'block';
+        btnSnap.style.display = 'block';
+        statusEl.textContent = '相機已開啟';
+      } catch (err) {
+        statusEl.textContent = '無法開啟相機，請確認權限或改用選取照片';
+        emptyTip.style.display = 'block';
+      }
+    });
+
+    btnSnap.addEventListener('click', async () => {
+      if (!video.videoWidth) return;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      ctx.drawImage(video, 0, 0);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      stopCamera();
+      await processImageDataUrl(dataUrl);
+    });
+
+    fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      stopCamera();
+      const reader = new FileReader();
+      reader.onload = async (ev) => {
+        await processImageDataUrl(ev.target.result);
+      };
+      reader.readAsDataURL(file);
+      fileInput.value = '';
+    });
+
+    async function processImageDataUrl(dataUrl) {
+      emptyTip.style.display = 'none';
+      canvas.style.display = 'block';
+      currentImg = new Image();
+      currentImg.onload = async () => {
+        const maxSide = 1280;
+        let w = currentImg.width;
+        let h = currentImg.height;
+        if (w > maxSide || h > maxSide) {
+          if (w > h) {
+            h = Math.round((h * maxSide) / w);
+            w = maxSide;
+          } else {
+            w = Math.round((w * maxSide) / h);
+            h = maxSide;
+          }
+        }
+        canvas.width = w;
+        canvas.height = h;
+        markers = [];
+        render();
+
+        if (!model) {
+          statusEl.textContent = '等待模型載入中...';
+          await loadModel();
+        }
+        if (model) {
+          statusEl.textContent = 'AI 辨識中...';
+          const predictions = await model.detect(canvas);
+          markers = predictions.map(p => ({
+            x: (p.bbox[0] + p.bbox[2] / 2) / w,
+            y: (p.bbox[1] + p.bbox[3] / 2) / h
+          }));
+          statusEl.textContent = `辨識完成（共 ${markers.length} 個）`;
+          render();
+        }
+      };
+      currentImg.src = dataUrl;
+    }
+
+    function render() {
+      if (!currentImg.src) {
+        totalCountEl.textContent = '0';
+        return;
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(currentImg, 0, 0, canvas.width, canvas.height);
+
+      const radius = Math.max(14, Math.min(canvas.width, canvas.height) * 0.025);
+      markers.forEach((m, idx) => {
+        const px = m.x * canvas.width;
+        const py = m.y * canvas.height;
+
+        ctx.beginPath();
+        ctx.arc(px, py, radius, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.88)';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `bold ${Math.round(radius * 1.05)}px sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(idx + 1), px, py + 1);
+      });
+
+      totalCountEl.textContent = String(markers.length);
+    }
+
+    canvas.addEventListener('click', (e) => {
+      if (!currentImg.src) return;
+      const rect = canvas.getBoundingClientRect();
+      const clickX = (e.clientX - rect.left) / rect.width;
+      const clickY = (e.clientY - rect.top) / rect.height;
+
+      const hitThreshold = 0.045;
+      const hitIndex = markers.findIndex(m => {
+        const dx = m.x - clickX;
+        const dy = m.y - clickY;
+        return Math.hypot(dx, dy) < hitThreshold;
+      });
+
+      if (hitIndex >= 0) {
+        markers.splice(hitIndex, 1);
+      } else {
+        markers.push({ x: clickX, y: clickY });
+      }
+      statusEl.textContent = `已更新（共 ${markers.length} 個）`;
+      render();
+    });
+
+    btnClear.addEventListener('click', () => {
+      stopCamera();
+      currentImg = new Image();
+      markers = [];
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      canvas.style.display = 'none';
+      emptyTip.style.display = 'block';
+      totalCountEl.textContent = '0';
+      statusEl.textContent = model ? '模型已就緒' : '載入模型中...';
+    });
+  </script>
+</body>
+</html>
